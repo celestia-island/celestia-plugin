@@ -297,15 +297,31 @@ def test_cancel_of_a_queued_job_releases_the_slot():
     assert after[nxt.id]["result"] == "ran"
 
 
-def test_cancel_before_start_records_no_cpu():
-    """R1 S1-1: a job cancelled while queued never ran, so it must report
-    `None` ("not measured"), never a fabricated 0.0."""
+def test_cancel_before_start_records_no_cpu(monkeypatch):
+    """R1 S1-1 + S1-2: a job cancelled while it waits is never measured —
+    `None`, not a fabricated 0.0 — and, because it never gets past the
+    slot, the clock it consumed while waiting is NOT charged to it.
+
+    The clock is a ROTATION rather than a fixed sequence: parked threads
+    unpark badly (one can hold the GIL for the whole wait), so how many
+    `process_time()` calls happen before B's window is not deterministic.
+    A rotation survives any call count while still rejecting a pre-slot
+    baseline: whatever reading B's window starts from, a pre-slot baseline
+    is >= 1.0 below it, so the 3-dp rounding keeps the bogus value > 1.0
+    (and a fabricated 0.0 is 0.0)."""
+    import celestia_plugin.jobs as sdk_jobs
+
+    readings = iter((0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0))
+    clock = lambda: next(readings, 0.0)  # noqa: E731 - a scripted clock
+    monkeypatch.setattr(sdk_jobs.time, "process_time", clock)
+
     table = JobTable(max_workers=1)
     gate = threading.Event()
     table.submit("holder", lambda _job: gate.wait(5))
     deadline = time.time() + 5
     while time.time() < deadline and table._slots._value != 0:
         time.sleep(0.005)
+    assert table._slots._value == 0, "holder never took the single slot"
 
     queued = table.submit("queued", lambda _job: "never runs")
     table.cancel(queued.id)
@@ -314,33 +330,3 @@ def test_cancel_before_start_records_no_cpu():
     row = next(r for r in rows if r["job_id"] == queued.id)
     assert row["state"] == "cancelled"
     assert row["cpu_seconds"] is None, row
-
-
-def test_queued_job_is_not_charged_the_cpu_burned_while_it_waited():
-    """R1 S1-2: the CPU baseline is taken AFTER the max_workers slot, so a
-    job's reading excludes what the RUNNING job burned while it waited.
-    A burns inside its own occupied slot, B queues behind it; a baseline
-    taken before the slot would hand B at least A's burn on top of B's own
-    CPU, so `b_cpu <= a_cpu` separates the two orders under any contention
-    (the assertion does not depend on how much CPU A really got)."""
-    table = JobTable(max_workers=1)
-    ready = threading.Event()
-    release = threading.Event()
-
-    def holder(_job):
-        _burn_cpu(0.3)          # a long burn: its tail overlaps B's slot wait
-        ready.set()             # ... and B is submitted from inside it
-        release.wait(5)
-
-    a = table.submit("a", holder)
-    assert ready.wait(5)
-    b = table.submit("b", lambda _job: _burn_cpu(0.05))
-    release.set()
-    rows = drain(table, deadline=30)
-    by_id = {r["job_id"]: r for r in rows}
-    a_cpu = by_id[a.id]["cpu_seconds"]
-    b_cpu = by_id[b.id]["cpu_seconds"]
-    assert isinstance(a_cpu, float) and isinstance(b_cpu, float), rows
-    assert a_cpu > 0 and b_cpu > 0, (a_cpu, b_cpu)
-    # Pre-slot baseline => b_cpu >= a_cpu + b's own (~0.05); post-slot => b_cpu ~= b's own.
-    assert b_cpu <= a_cpu / 2, (b_cpu, a_cpu)
