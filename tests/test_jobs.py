@@ -254,7 +254,7 @@ def test_cpu_seconds_present_on_failure_and_cancel_paths():
 
 def test_cpu_seconds_none_until_the_job_ends():
     """A queued/running job has no window yet — the field is None, not 0.0
-    (0.0 is a measurement; None is "not yet measured")."""
+    (0.0 is a measurement; None is "not yet measured"). MUT:m-zero"""
     table = JobTable(max_workers=1)
     release = threading.Event()
     job = table.submit("hold", lambda _job: release.wait(5) or None)
@@ -298,9 +298,9 @@ def test_cancel_of_a_queued_job_releases_the_slot():
 
 
 def test_cancel_before_start_records_no_cpu():
-    """R1 S1-1: a job cancelled while it waits is never measured — `None`,
-    not a fabricated 0.0. (This pins the pre-start path only; that the wait
-    itself is not CHARGED is pinned separately, below.)"""
+    """MUT:m-pre-start — R1 S1-1: a job cancelled while it waits is never
+    measured (`None`), never a fabricated 0.0. This pins the pre-start path
+    only; that the wait itself is not CHARGED is pinned separately, below."""
     table = JobTable(max_workers=1)
     gate = threading.Event()
     table.submit("holder", lambda _job: gate.wait(5))
@@ -326,16 +326,16 @@ def test_a_job_queued_behind_a_burning_holder_is_not_charged_its_wait():
     A holds the slot with a plain continuous CPU burn (`process_time`
     busy-wait, no Event gate, no sleep) while B, doing trivial work, is
     submitted behind it. Correct order: B's reading is B's own work, well
-    under 0.1 s — it must never inherit the holder's burn.
+    under 0.1 s — it must never inherit the holder's burn. MUT:m-gamma
 
-    LIMIT (measured, disclosed): this is a regression guard for "a queued
-    job is charged somebody else's CPU", NOT a discriminator for moving the
-    baseline to just before `slots.acquire()`. Because `submit()` spawns
+    LIMIT (measured, disclosed): MUT:m-gamma — this is a regression guard
+    for "a queued job is charged somebody else's CPU", NOT a discriminator
+    for moving the baseline to just before `slots.acquire()`. `submit()` spawns
     before it returns, the waiter is already parked on the semaphore, so the
     window between a moved baseline and the acquire is ~0 and no fixture
     shape can see it (a raw-log probe and this fixture were both measured
-    green under that mutation alone). The baseline's position is enforced by
-    review of `_run`, not by a test.
+    green under that mutation alone, MUT:m-gamma). The baseline's position is
+    enforced by review of `_run`, not by a test.
     """
     table = JobTable(max_workers=1)
 
