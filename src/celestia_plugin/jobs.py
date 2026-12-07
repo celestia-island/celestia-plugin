@@ -18,10 +18,12 @@ this field, so where it lands and what it measures are contract:
   process) sampled at job start and in the finally block, rounded to 3
   decimals. A job still queued behind the `max_workers` semaphore when the
   clock was taken is not charged for its wait.
-- **Known limit**: the sample is process-wide, so under `max_workers > 1`
-  the delta also contains any other job running in that window — per-job
-  attribution is exact only with one worker (engines that serialize pass
-  `max_workers=1`; `None` means unbounded, i.e. not exact).
+- **Known limit**: the sample is process-wide, so whenever more than one
+  job runs at the same time the delta also contains the other jobs' CPU.
+  Per-job attribution is therefore exact only when the table serializes:
+  pass `max_workers=1` explicitly. The default (`max_workers=None`) is
+  UNBOUNDED, not serial — a table built without the argument gets an
+  approximate reading.
 """
 
 from __future__ import annotations
@@ -178,6 +180,11 @@ class JobTable:
     def _run(self, job: Job, fn: Callable[[Job], Any]) -> None:
         if self._slots is not None:
             self._slots.acquire()
+        # Bound BEFORE the try: the pre-start cancellation path raises
+        # straight away, and the finally must still be able to release the
+        # slot. An unbound name here aborted the finally (UnboundLocalError)
+        # and leaked the semaphore for the life of the process.
+        cpu_started: float | None = None
         try:
             if job.cancelled():
                 raise CancelledError("cancelled before start")

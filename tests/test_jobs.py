@@ -266,3 +266,81 @@ def test_cpu_seconds_none_until_the_job_ends():
     release.set()
     rows = drain(table)
     assert isinstance(rows[0]["cpu_seconds"], float)
+
+
+def test_cancel_of_a_queued_job_releases_the_slot():
+    """R1 S0: the pre-start cancellation path raises before the CPU baseline
+    is taken. When `cpu_started` was only bound inside the try, the finally
+    died on UnboundLocalError, skipped `slots.release()` and leaked the
+    semaphore — every later job then sat `queued` forever. Pin the release,
+    not just the cancelled state."""
+    table = JobTable(max_workers=1)
+    gate = threading.Event()
+    table.submit("holder", lambda _job: gate.wait(5))
+    deadline = time.time() + 5
+    while time.time() < deadline and table._slots._value != 0:
+        time.sleep(0.005)
+    assert table._slots._value == 0, "holder never took the single slot"
+
+    queued = table.submit("queued", lambda _job: "never runs")
+    assert queued.state == "queued"
+    assert table.cancel(queued.id)["accepted"] is True
+    gate.set()
+
+    rows = drain(table)
+    by_id = {r["job_id"]: r for r in rows}
+    assert by_id[queued.id]["state"] == "cancelled"
+    # the slot came back: a fresh job actually runs
+    nxt = table.submit("after", lambda _job: "ran")
+    after = {r["job_id"]: r for r in drain(table)}
+    assert after[nxt.id]["state"] == "succeeded", after[nxt.id]
+    assert after[nxt.id]["result"] == "ran"
+
+
+def test_cancel_before_start_records_no_cpu():
+    """R1 S1-1: a job cancelled while queued never ran, so it must report
+    `None` ("not measured"), never a fabricated 0.0."""
+    table = JobTable(max_workers=1)
+    gate = threading.Event()
+    table.submit("holder", lambda _job: gate.wait(5))
+    deadline = time.time() + 5
+    while time.time() < deadline and table._slots._value != 0:
+        time.sleep(0.005)
+
+    queued = table.submit("queued", lambda _job: "never runs")
+    table.cancel(queued.id)
+    gate.set()
+    rows = drain(table)
+    row = next(r for r in rows if r["job_id"] == queued.id)
+    assert row["state"] == "cancelled"
+    assert row["cpu_seconds"] is None, row
+
+
+def test_queued_job_is_not_charged_the_cpu_burned_while_it_waited():
+    """R1 S1-2: the CPU baseline is taken AFTER the max_workers slot, so a
+    job's reading excludes what the RUNNING job burned while it waited.
+    A burns inside its own occupied slot, B queues behind it; a baseline
+    taken before the slot would hand B at least A's burn on top of B's own
+    CPU, so `b_cpu <= a_cpu` separates the two orders under any contention
+    (the assertion does not depend on how much CPU A really got)."""
+    table = JobTable(max_workers=1)
+    ready = threading.Event()
+    release = threading.Event()
+
+    def holder(_job):
+        _burn_cpu(0.3)          # a long burn: its tail overlaps B's slot wait
+        ready.set()             # ... and B is submitted from inside it
+        release.wait(5)
+
+    a = table.submit("a", holder)
+    assert ready.wait(5)
+    b = table.submit("b", lambda _job: _burn_cpu(0.05))
+    release.set()
+    rows = drain(table, deadline=30)
+    by_id = {r["job_id"]: r for r in rows}
+    a_cpu = by_id[a.id]["cpu_seconds"]
+    b_cpu = by_id[b.id]["cpu_seconds"]
+    assert isinstance(a_cpu, float) and isinstance(b_cpu, float), rows
+    assert a_cpu > 0 and b_cpu > 0, (a_cpu, b_cpu)
+    # Pre-slot baseline => b_cpu >= a_cpu + b's own (~0.05); post-slot => b_cpu ~= b's own.
+    assert b_cpu <= a_cpu / 2, (b_cpu, a_cpu)
