@@ -297,24 +297,10 @@ def test_cancel_of_a_queued_job_releases_the_slot():
     assert after[nxt.id]["result"] == "ran"
 
 
-def test_cancel_before_start_records_no_cpu(monkeypatch):
-    """R1 S1-1 + S1-2: a job cancelled while it waits is never measured —
-    `None`, not a fabricated 0.0 — and, because it never gets past the
-    slot, the clock it consumed while waiting is NOT charged to it.
-
-    The clock is a ROTATION rather than a fixed sequence: parked threads
-    unpark badly (one can hold the GIL for the whole wait), so how many
-    `process_time()` calls happen before B's window is not deterministic.
-    A rotation survives any call count while still rejecting a pre-slot
-    baseline: whatever reading B's window starts from, a pre-slot baseline
-    is >= 1.0 below it, so the 3-dp rounding keeps the bogus value > 1.0
-    (and a fabricated 0.0 is 0.0)."""
-    import celestia_plugin.jobs as sdk_jobs
-
-    readings = iter((0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0))
-    clock = lambda: next(readings, 0.0)  # noqa: E731 - a scripted clock
-    monkeypatch.setattr(sdk_jobs.time, "process_time", clock)
-
+def test_cancel_before_start_records_no_cpu():
+    """R1 S1-1: a job cancelled while it waits is never measured — `None`,
+    not a fabricated 0.0. (This pins the pre-start path only; that the wait
+    itself is not CHARGED is pinned separately, below.)"""
     table = JobTable(max_workers=1)
     gate = threading.Event()
     table.submit("holder", lambda _job: gate.wait(5))
@@ -330,3 +316,39 @@ def test_cancel_before_start_records_no_cpu(monkeypatch):
     row = next(r for r in rows if r["job_id"] == queued.id)
     assert row["state"] == "cancelled"
     assert row["cpu_seconds"] is None, row
+
+
+def test_a_job_queued_behind_a_burning_holder_is_not_charged_its_wait():
+    """R1 S1-2 (threshold form): the CPU baseline is taken AFTER the
+    max_workers slot, so a queued job must not inherit what the running job
+    burned while it waited.
+
+    A holds the slot with a plain continuous CPU burn (`process_time`
+    busy-wait, no Event gate, no sleep) while B, doing trivial work, is
+    submitted behind it. Correct order: B's reading is B's own work, well
+    under 0.1 s — it must never inherit the holder's burn.
+
+    LIMIT (measured, disclosed): this is a regression guard for "a queued
+    job is charged somebody else's CPU", NOT a discriminator for moving the
+    baseline to just before `slots.acquire()`. Because `submit()` spawns
+    before it returns, the waiter is already parked on the semaphore, so the
+    window between a moved baseline and the acquire is ~0 and no fixture
+    shape can see it (a raw-log probe and this fixture were both measured
+    green under that mutation alone). The baseline's position is enforced by
+    review of `_run`, not by a test.
+    """
+    table = JobTable(max_workers=1)
+
+    def holder(_job):
+        start = time.process_time()
+        while time.process_time() - start < 0.6:
+            pass
+
+    a = table.submit("a", holder)
+    b = table.submit("b", lambda _job: None)  # queued behind A from the start
+    rows = drain(table, deadline=30)
+    by_id = {r["job_id"]: r for r in rows}
+    assert by_id[a.id]["cpu_seconds"] >= 0.5, by_id[a.id]   # A really burned
+    b_cpu = by_id[b.id]["cpu_seconds"]
+    assert isinstance(b_cpu, float), by_id[b.id]
+    assert b_cpu < 0.1, (b_cpu, by_id[a.id]["cpu_seconds"])  # no inherited burn
