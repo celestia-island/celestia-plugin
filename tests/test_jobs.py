@@ -198,3 +198,71 @@ def test_cancelled_error_is_caught_as_cancelled_state():
     started.wait(5)
     rows = drain(table)
     assert rows[0]["state"] == "cancelled"
+
+
+def _burn_cpu(deadline_s):
+    """Spin for wall-clock `deadline_s` — pure-Python work, so this thread
+    accumulates process CPU instead of sleeping through it."""
+    end = time.time() + deadline_s
+    while time.time() < end:
+        pass
+
+
+def test_cpu_seconds_is_measured_on_the_snapshot():
+    """Core-hours billing reads `cpu_seconds` off the job row — a job that
+    burns CPU must report it, non-negative and > 0 for a real burn."""
+    table = JobTable(max_workers=1)
+    table.submit("burn", lambda _job: _burn_cpu(0.05))
+    rows = drain(table)
+    assert rows[0]["state"] == "succeeded"
+    cpu = rows[0]["cpu_seconds"]
+    assert isinstance(cpu, float), rows[0]
+    assert cpu > 0, rows[0]
+
+
+def test_cpu_seconds_present_on_failure_and_cancel_paths():
+    """All three endings go through `_run`'s finally: failed and cancelled
+    jobs burned CPU too and must carry the same field."""
+    table = JobTable(max_workers=1)
+
+    def boom(_job):
+        _burn_cpu(0.02)
+        raise RuntimeError("boom")
+
+    table.submit("boom", boom)
+
+    started = threading.Event()
+
+    def slow(job):
+        started.set()
+        for _ in range(500):
+            job.check_cancelled()
+            _burn_cpu(0.005)
+
+    job = table.submit("slow", slow)
+    assert started.wait(5)
+    assert table.cancel(job.id)["accepted"] is True
+    rows = drain(table)
+    by_id = {r["job_id"]: r for r in rows}
+    assert {by_id[r["job_id"]]["state"] for r in rows} == {"failed", "cancelled"}
+    for row in rows:
+        assert isinstance(row["cpu_seconds"], float), row
+        assert row["cpu_seconds"] >= 0, row
+    assert by_id[job.id]["state"] == "cancelled"
+    assert by_id[job.id]["cpu_seconds"] > 0
+
+
+def test_cpu_seconds_none_until_the_job_ends():
+    """A queued/running job has no window yet — the field is None, not 0.0
+    (0.0 is a measurement; None is "not yet measured")."""
+    table = JobTable(max_workers=1)
+    release = threading.Event()
+    job = table.submit("hold", lambda _job: release.wait(5) or None)
+    deadline = time.time() + 5
+    while time.time() < deadline and job.state != "running":
+        time.sleep(0.01)
+    assert job.cpu_seconds is None
+    assert table.get(job.id).snapshot()["cpu_seconds"] is None
+    release.set()
+    rows = drain(table)
+    assert isinstance(rows[0]["cpu_seconds"], float)

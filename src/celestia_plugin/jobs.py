@@ -3,6 +3,25 @@
 Engines wrap their heavy work in `JobTable.submit`; the job thread reports
 progress through the handle and honours cooperative cancellation. The table
 is the engine's single source of truth for `*.status` / `*.cancel` RPCs.
+
+Each job also carries `cpu_seconds`: the PROCESS CPU-time delta over its
+run window, taken in the `_run` finally block so success / failure /
+cancellation are all measured. Accounts bill engine work in core-hours off
+this field, so where it lands and what it measures are contract:
+
+- **Landing**: `Job.snapshot()["cpu_seconds"]` — i.e. inside the job row
+  every engine already returns from its `*.status` / `*.result` methods.
+  It lives in the row, not in the engine's own result payload, so the
+  number exists for failed and cancelled jobs too (they burn CPU but have
+  no result).
+- **What it measures**: `time.process_time()` (user + system, whole
+  process) sampled at job start and in the finally block, rounded to 3
+  decimals. A job still queued behind the `max_workers` semaphore when the
+  clock was taken is not charged for its wait.
+- **Known limit**: the sample is process-wide, so under `max_workers > 1`
+  the delta also contains any other job running in that window — per-job
+  attribution is exact only with one worker (engines that serialize pass
+  `max_workers=1`; `None` means unbounded, i.e. not exact).
 """
 
 from __future__ import annotations
@@ -43,6 +62,9 @@ class Job:
     progress_message: str = ""
     result: Any = None
     error: str | None = None
+    # Process CPU seconds spent inside this job's run window (see module
+    # docstring); `None` while queued or running.
+    cpu_seconds: float | None = None
     # Owner-only bits (never serialized by `snapshot`).
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
 
@@ -74,6 +96,7 @@ class Job:
             "progress_message": self.progress_message,
             "result": self.result if self.state == SUCCEEDED else None,
             "error": self.error,
+            "cpu_seconds": self.cpu_seconds,
         }
 
 
@@ -160,6 +183,8 @@ class JobTable:
                 raise CancelledError("cancelled before start")
             job.state = RUNNING
             job.started_at = time.time()
+            # Baseline AFTER the slot: queue time is not job CPU.
+            cpu_started = time.process_time()
             self._emit("jobs.started", {"job_id": job.id})
             job.result = fn(job)
             job.state = SUCCEEDED
@@ -175,6 +200,8 @@ class JobTable:
             self._emit("jobs.failed", {"job_id": job.id, "error": job.error})
         finally:
             job.finished_at = time.time()
+            if cpu_started is not None:
+                job.cpu_seconds = round(max(0.0, time.process_time() - cpu_started), 3)
             if self._slots is not None:
                 self._slots.release()
 
