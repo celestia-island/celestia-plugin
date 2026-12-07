@@ -198,3 +198,157 @@ def test_cancelled_error_is_caught_as_cancelled_state():
     started.wait(5)
     rows = drain(table)
     assert rows[0]["state"] == "cancelled"
+
+
+def _burn_cpu(deadline_s):
+    """Spin for wall-clock `deadline_s` — pure-Python work, so this thread
+    accumulates process CPU instead of sleeping through it."""
+    end = time.time() + deadline_s
+    while time.time() < end:
+        pass
+
+
+def test_cpu_seconds_is_measured_on_the_snapshot():
+    """Core-hours billing reads `cpu_seconds` off the job row — a job that
+    burns CPU must report it, non-negative and > 0 for a real burn."""
+    table = JobTable(max_workers=1)
+    table.submit("burn", lambda _job: _burn_cpu(0.05))
+    rows = drain(table)
+    assert rows[0]["state"] == "succeeded"
+    cpu = rows[0]["cpu_seconds"]
+    assert isinstance(cpu, float), rows[0]
+    assert cpu > 0, rows[0]
+
+
+def test_cpu_seconds_present_on_failure_and_cancel_paths():
+    """All three endings go through `_run`'s finally: failed and cancelled
+    jobs burned CPU too and must carry the same field."""
+    table = JobTable(max_workers=1)
+
+    def boom(_job):
+        _burn_cpu(0.02)
+        raise RuntimeError("boom")
+
+    table.submit("boom", boom)
+
+    started = threading.Event()
+
+    def slow(job):
+        started.set()
+        for _ in range(500):
+            job.check_cancelled()
+            _burn_cpu(0.005)
+
+    job = table.submit("slow", slow)
+    assert started.wait(5)
+    assert table.cancel(job.id)["accepted"] is True
+    rows = drain(table)
+    by_id = {r["job_id"]: r for r in rows}
+    assert {by_id[r["job_id"]]["state"] for r in rows} == {"failed", "cancelled"}
+    for row in rows:
+        assert isinstance(row["cpu_seconds"], float), row
+        assert row["cpu_seconds"] >= 0, row
+    assert by_id[job.id]["state"] == "cancelled"
+    assert by_id[job.id]["cpu_seconds"] > 0
+
+
+def test_cpu_seconds_none_until_the_job_ends():
+    """A queued/running job has no window yet — the field is None, not 0.0
+    (0.0 is a measurement; None is "not yet measured"). MUT:m-zero"""
+    table = JobTable(max_workers=1)
+    release = threading.Event()
+    job = table.submit("hold", lambda _job: release.wait(5) or None)
+    deadline = time.time() + 5
+    while time.time() < deadline and job.state != "running":
+        time.sleep(0.01)
+    assert job.cpu_seconds is None
+    assert table.get(job.id).snapshot()["cpu_seconds"] is None
+    release.set()
+    rows = drain(table)
+    assert isinstance(rows[0]["cpu_seconds"], float)
+
+
+def test_cancel_of_a_queued_job_releases_the_slot():
+    """R1 S0: the pre-start cancellation path raises before the CPU baseline
+    is taken. When `cpu_started` was only bound inside the try, the finally
+    died on UnboundLocalError, skipped `slots.release()` and leaked the
+    semaphore — every later job then sat `queued` forever. Pin the release,
+    not just the cancelled state."""
+    table = JobTable(max_workers=1)
+    gate = threading.Event()
+    table.submit("holder", lambda _job: gate.wait(5))
+    deadline = time.time() + 5
+    while time.time() < deadline and table._slots._value != 0:
+        time.sleep(0.005)
+    assert table._slots._value == 0, "holder never took the single slot"
+
+    queued = table.submit("queued", lambda _job: "never runs")
+    assert queued.state == "queued"
+    assert table.cancel(queued.id)["accepted"] is True
+    gate.set()
+
+    rows = drain(table)
+    by_id = {r["job_id"]: r for r in rows}
+    assert by_id[queued.id]["state"] == "cancelled"
+    # the slot came back: a fresh job actually runs
+    nxt = table.submit("after", lambda _job: "ran")
+    after = {r["job_id"]: r for r in drain(table)}
+    assert after[nxt.id]["state"] == "succeeded", after[nxt.id]
+    assert after[nxt.id]["result"] == "ran"
+
+
+def test_cancel_before_start_records_no_cpu():
+    """MUT:m-pre-start — R1 S1-1: a job cancelled while it waits is never
+    measured (`None`), never a fabricated 0.0. This pins the pre-start path
+    only; that the wait itself is not CHARGED is pinned separately, below."""
+    table = JobTable(max_workers=1)
+    gate = threading.Event()
+    table.submit("holder", lambda _job: gate.wait(5))
+    deadline = time.time() + 5
+    while time.time() < deadline and table._slots._value != 0:
+        time.sleep(0.005)
+    assert table._slots._value == 0, "holder never took the single slot"
+
+    queued = table.submit("queued", lambda _job: "never runs")
+    table.cancel(queued.id)
+    gate.set()
+    rows = drain(table)
+    row = next(r for r in rows if r["job_id"] == queued.id)
+    assert row["state"] == "cancelled"
+    assert row["cpu_seconds"] is None, row
+
+
+def test_a_job_queued_behind_a_burning_holder_is_not_charged_its_wait():
+    """R1 S1-2 (threshold form): the CPU baseline is taken AFTER the
+    max_workers slot, so a queued job must not inherit what the running job
+    burned while it waited.
+
+    A holds the slot with a plain continuous CPU burn (`process_time`
+    busy-wait, no Event gate, no sleep) while B, doing trivial work, is
+    submitted behind it. Correct order: B's reading is B's own work, well
+    under 0.1 s — it must never inherit the holder's burn. MUT:m-gamma
+
+    LIMIT (measured, disclosed): MUT:m-gamma — this is a regression guard
+    for "a queued job is charged somebody else's CPU", NOT a discriminator
+    for moving the baseline to just before `slots.acquire()`. `submit()` spawns
+    before it returns, the waiter is already parked on the semaphore, so the
+    window between a moved baseline and the acquire is ~0 and no fixture
+    shape can see it (a raw-log probe and this fixture were both measured
+    green under that mutation alone, MUT:m-gamma). The baseline's position is
+    enforced by review of `_run`, not by a test.
+    """
+    table = JobTable(max_workers=1)
+
+    def holder(_job):
+        start = time.process_time()
+        while time.process_time() - start < 0.6:
+            pass
+
+    a = table.submit("a", holder)
+    b = table.submit("b", lambda _job: None)  # queued behind A from the start
+    rows = drain(table, deadline=30)
+    by_id = {r["job_id"]: r for r in rows}
+    assert by_id[a.id]["cpu_seconds"] >= 0.5, by_id[a.id]   # A really burned
+    b_cpu = by_id[b.id]["cpu_seconds"]
+    assert isinstance(b_cpu, float), by_id[b.id]
+    assert b_cpu < 0.1, (b_cpu, by_id[a.id]["cpu_seconds"])  # no inherited burn
