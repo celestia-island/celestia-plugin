@@ -1,6 +1,18 @@
-# celestia-plugin
+<p align="center"><img src="https://raw.githubusercontent.com/celestia-island/celestia-island.github.io/main/res/logos/celestia-plugin.webp" alt="celestia-plugin" width="180"/></p>
 
-Python plugin/engine SDK for the celestia panel fabric.
+<h1 align="center">celestia-plugin</h1>
+
+<div align="center">
+<strong>Python plugin/engine SDK for the celestia panel fabric</strong>
+</div>
+
+<div align="center">
+
+[![License: SySL 1.0](https://img.shields.io/badge/license-SySL%201.0-blue)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/celestia-island/celestia-plugin/ci.yml?label=CI)](https://github.com/celestia-island/celestia-plugin/actions/workflows/ci.yml)
+[![GitHub](https://img.shields.io/badge/github-celestia--island%2Fcelestia--plugin-blue.svg)](https://github.com/celestia-island/celestia-plugin)
+
+</div>
 
 The Python twin of `plana` / `plana-rpc-client`: any Python tool (scientific
 computing, data processing, hardware wrappers) gains, with a small dependency,
@@ -25,3 +37,7 @@ only. PyPI publication is a separate, user-gated decision.
 Upstream panel dialect reference: celestia-integration `world_service`
 (`POST {base_url}/api/rpc?token={connection_token}`, batch responses fan out
 notifications to subscribed browsers).
+
+## License
+
+SySL 1.0 — see [LICENSE](LICENSE).
