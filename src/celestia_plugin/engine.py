@@ -17,6 +17,7 @@ import logging
 import os
 import signal
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Callable
 
@@ -64,8 +65,11 @@ class EngineServer:
         httpd = self.rpc.build_http_server(host, port)
         bound_host, bound_port = httpd.server_address[:2]
         log.info(
-            "engine %s %s listening on %s:%s (token from env)", self.name, self.version,
-            bound_host, bound_port,
+            "engine %s %s listening on %s:%s (token from env)",
+            self.name,
+            self.version,
+            bound_host,
+            bound_port,
         )
         print(
             f"[celestia-plugin] engine {self.name} {self.version} "
@@ -73,17 +77,24 @@ class EngineServer:
             flush=True,
         )
 
-        def _stop(signum: int, _frame: Any) -> None:
-            log.info("signal %s — shutting down", signum)
-            raise KeyboardInterrupt()
+        if threading.current_thread() is threading.main_thread():
+            def _stop(signum: int, _frame: Any) -> None:
+                log.info("signal %s — shutting down", signum)
+                raise KeyboardInterrupt()
 
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            signal.signal(sig, _stop)
+            prev_handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+            for sig in prev_handlers:
+                signal.signal(sig, _stop)
+        else:
+            prev_handlers = {}
+
         try:
             httpd.serve_forever(poll_interval=0.2)
         except KeyboardInterrupt:
             pass
         finally:
+            for sig, prev in prev_handlers.items():
+                signal.signal(sig, prev)
             httpd.server_close()
             log.info("engine stopped")
 
@@ -119,8 +130,13 @@ def ensure_prerequisites(
     artifacts_dir_from_env(artifacts_env)
 
 
-def main_entry(argv: list[str] | None = None, *, name: str, version: str,
-               build: Callable[[str, Path], EngineServer]) -> int:
+def main_entry(
+    argv: list[str] | None = None,
+    *,
+    name: str,
+    version: str,
+    build: Callable[[str, Path], EngineServer],
+) -> int:
     """Shared `python -m <engine>` entry: parse args, build, serve.
 
     `build(token, artifacts_dir)` returns the configured EngineServer."""
@@ -132,6 +148,9 @@ def main_entry(argv: list[str] | None = None, *, name: str, version: str,
     parser.add_argument("--token-env", default=DEFAULT_ENV_PREFIX + "TOKEN")
     parser.add_argument("--artifacts-env", default=DEFAULT_ENV_PREFIX + "ARTIFACTS")
     args = parser.parse_args(argv)
+    if not 0 <= args.port <= 65535:
+        print(f"[celestia-plugin] configuration error: port must be in 0..65535, got {args.port}", file=sys.stderr)
+        return 2
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     try:

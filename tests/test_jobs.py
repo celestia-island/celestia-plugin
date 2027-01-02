@@ -293,8 +293,49 @@ def test_cancel_of_a_queued_job_releases_the_slot():
     # the slot came back: a fresh job actually runs
     nxt = table.submit("after", lambda _job: "ran")
     after = {r["job_id"]: r for r in drain(table)}
-    assert after[nxt.id]["state"] == "succeeded", after[nxt.id]
+    assert after[nxt.id]["state"] == "succeeded"
     assert after[nxt.id]["result"] == "ran"
+
+
+def test_progress_validation_and_constructor_bool_guards():
+    import pytest
+    from celestia_plugin.jobs import Job
+
+    for bad in (-0.1, 1.1, float("nan"), float("inf"), True, "0.5"):
+        job = Job(id="j1", name="t")
+        with pytest.raises(ValueError):
+            job.report_progress(bad)  # type: ignore[arg-type]
+
+    for bad_workers in (0, -1, True, False, 1.5):
+        with pytest.raises(ValueError):
+            JobTable(max_workers=bad_workers)  # type: ignore[arg-type]
+    for bad_queued in (0, -1, True, False, 1.5):
+        with pytest.raises(ValueError):
+            JobTable(max_queued=bad_queued)  # type: ignore[arg-type]
+
+
+def test_concurrent_submit_and_list_never_raise_runtime_error():
+    table = JobTable(max_workers=4)
+    errors: list[Exception] = []
+
+    def reader():
+        try:
+            for _ in range(200):
+                table.list()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=reader) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for _ in range(30):
+        table.submit("fast", lambda _j: "ok")
+    for t in threads:
+        t.join(5)
+    assert errors == [], f"concurrent list() raised: {errors}"
+    rows = drain(table)
+    assert len(rows) == 30
+    assert all(r["state"] == "succeeded" for r in rows)
 
 
 def test_cancel_before_start_records_no_cpu():
