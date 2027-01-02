@@ -119,3 +119,84 @@ def test_config_missing_file_and_required_key(tmp_path):
     cfg = load_config(file_path=str(tmp_path / "c.json"))
     with pytest.raises(ConfigError):
         require(cfg, "token", str)
+
+
+def test_artifact_control_chars_dot_symlink_dir_and_post_register_swap(tmp_path):
+    store = ArtifactStore(tmp_path / "root")
+    job_dir = store.job_dir("jobabc123")
+    # Control chars, NUL, empty, dot-prefixed filenames rejected.
+    (job_dir / ".hidden").write_bytes(b"x")
+    (job_dir / "ok.txt").write_bytes(b"hello")
+    for bad_name in ("", ".hidden", ".", "..", "a\x00b", "a\nb", "a\x7fb", 123):
+        with pytest.raises(ArtifactError):
+            store.register("jobabc123", bad_name)  # type: ignore[arg-type]
+
+    # Trailing newline in job_id must be rejected (fullmatch, not $).
+    with pytest.raises(ArtifactError):
+        store.job_dir("jobabc123\n")
+    with pytest.raises(ArtifactError):
+        store.register("jobabc123\n", "ok.txt")
+
+    # Directory with regular file name must be rejected.
+    (job_dir / "subdir").mkdir()
+    with pytest.raises(ArtifactError):
+        store.register("jobabc123", "subdir")
+
+    # Symlink swapped in AFTER registration must be caught by path_of.
+    art = store.register("jobabc123", "ok.txt")
+    target = job_dir / "ok.txt"
+    target.unlink()
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"secret")
+    target.symlink_to(outside)
+    with pytest.raises(ArtifactError):
+        store.path_of(art)
+
+    # Crafted Artifact with bad job_id rejected by path_of.
+    from celestia_plugin.artifacts import Artifact
+
+    bad_job = Artifact(id="bad000000002", job_id="../outside", filename="x.txt", size=1, sha256="0" * 64)
+    with pytest.raises(ArtifactError):
+        store.path_of(bad_job)
+
+
+def test_engine_main_entry_and_validation(tmp_path, monkeypatch):
+    from celestia_plugin.engine import EngineServer, main_entry
+
+    # Blank token rejected at EngineServer construction.
+    with pytest.raises(ValueError):
+        EngineServer(name="t", version="0.1.0", token="   ")
+    # Out-of-range port fails loud with exit code 2.
+    rc = main_entry(["--port", "70000"], name="t", version="0.1.0", build=lambda _t, _d: None)  # type: ignore[arg-type,return-value]
+    assert rc == 2
+
+    # main_entry works from a non-main thread (signal registration skipped cleanly).
+    import threading
+
+    arts = tmp_path / "arts"
+    arts.mkdir()
+    monkeypatch.setenv("TEST_TOK", "tok-secret")
+    monkeypatch.setenv("TEST_ARTS", str(arts))
+    served: list[tuple[str, int]] = []
+
+    class _FakeEngine:
+        def serve(self, host: str, port: int) -> None:
+            served.append((host, port))
+
+    err_rc: list[int] = []
+
+    def run_in_thread():
+        err_rc.append(
+            main_entry(
+                ["--host", "127.0.0.1", "--port", "0", "--token-env", "TEST_TOK", "--artifacts-env", "TEST_ARTS"],
+                name="t",
+                version="0.1.0",
+                build=lambda tok, d: _FakeEngine(),  # type: ignore[arg-type,return-value]
+            )
+        )
+
+    th = threading.Thread(target=run_in_thread)
+    th.start()
+    th.join(5)
+    assert err_rc == [0]
+    assert served == [("127.0.0.1", 0)]

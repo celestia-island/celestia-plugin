@@ -293,6 +293,135 @@ def test_batch_of_one_answers_array(server):
     assert isinstance(payload, list) and payload[0]["result"] == {"pong": True}
 
 
+def test_rpcserver_constructor_and_method_validation():
+    with pytest.raises(ValueError):
+        RpcServer(token="")
+    with pytest.raises(ValueError):
+        RpcServer(token="   ")
+    for bad_timeout in (0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            RpcServer(token=TOKEN, handler_timeout=bad_timeout)  # type: ignore[arg-type]
+    rpc = RpcServer(token=TOKEN)
+    for bad_name in ("", "/leading", " padded "):
+        with pytest.raises(ValueError):
+            rpc.register(bad_name, lambda _p, _c: None)
+
+
+def test_parse_error_and_invalid_request_preserve_id_over_http(server):
+    _, base = server
+    # Parse error carries id: null per JSON-RPC 2.0 §5.
+    req = urllib.request.Request(f"{base}/api/rpc?token={TOKEN}", data=b"{not json")
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        payload = json.loads(resp.read().decode())
+    assert payload == {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": -32700, "message": payload["error"]["message"]},
+    }
+
+    # Invalid request with valid id=77 preserves id=77.
+    req2 = urllib.request.Request(
+        f"{base}/api/rpc?token={TOKEN}",
+        data=json.dumps({"jsonrpc": "1.0", "id": 77, "method": "engine.info"}).encode(),
+    )
+    with urllib.request.urlopen(req2, timeout=5) as resp:
+        payload2 = json.loads(resp.read().decode())
+    assert payload2["id"] == 77
+    assert payload2["error"]["code"] == -32600
+
+
+def test_chunked_transfer_rejected_and_short_body_returns_400_not_stale(server):
+    import socket
+
+    rpc, base = server
+    seen = []
+    rpc.register("echo.seen", lambda params, _c: seen.append(params) or {"ok": True})
+    host, port_s = base.split("//")[1].split(":")
+    port = int(port_s)
+
+    # 1) Chunked transfer rejected with 411 instead of silently executing twice.
+    sock = socket.create_connection((host, port), timeout=5)
+    try:
+        raw_req = (
+            f"POST /api/rpc?token={TOKEN} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n\r\n"
+            "0\r\n\r\n"
+        ).encode()
+        sock.sendall(raw_req)
+        resp = b""
+        while chunk := sock.recv(4096):
+            resp += chunk
+        assert resp.startswith(b"HTTP/1.1 411"), resp[:120]
+    finally:
+        sock.close()
+    assert seen == []
+
+    # 2) Truncated body (declared 120 bytes, only 10 sent then EOF) returns 400
+    #    and never dispatches stale truncated bytes.
+    sock2 = socket.create_connection((host, port), timeout=5)
+    try:
+        body_part = b'{"jsonrpc"'
+        raw_req2 = (
+            f"POST /api/rpc?token={TOKEN} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Content-Length: 120\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode() + body_part
+        sock2.sendall(raw_req2)
+        sock2.shutdown(socket.SHUT_WR)
+        resp2 = b""
+        while chunk := sock2.recv(4096):
+            resp2 += chunk
+        assert resp2.startswith(b"HTTP/1.1 400"), resp2[:120]
+    finally:
+        sock2.close()
+    assert seen == []
+
+    # 3) Negative and non-ASCII Content-Length return 400 cleanly.
+    for bad_cl in ("-5", "+5", "abc"):
+        s = socket.create_connection((host, port), timeout=5)
+        try:
+            s.sendall(
+                (
+                    f"POST /api/rpc?token={TOKEN} HTTP/1.1\r\n"
+                    f"Host: {host}:{port}\r\n"
+                    f"Content-Length: {bad_cl}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode()
+            )
+            r = b""
+            while c := s.recv(4096):
+                r += c
+            assert r.startswith(b"HTTP/1.1 400"), (bad_cl, r[:120])
+        finally:
+            s.close()
+
+
+def test_artifact_nested_path_and_post_register_symlink_swap_over_http(server, tmp_path):
+    rpc, base = server
+    store = rpc.artifacts
+    job_dir = store.job_dir("job0002abcd")
+    f = job_dir / "data.bin"
+    f.write_bytes(b"abc")
+    art = store.register("job0002abcd", "data.bin")
+
+    # Nested path under /api/artifacts/ is rejected as 404.
+    with pytest.raises(urllib.error.HTTPError) as exc_nested:
+        urllib.request.urlopen(f"{base}/api/artifacts/a/{art.id}?token={TOKEN}", timeout=5)
+    assert exc_nested.value.code == 404
+
+    # Symlink swapped in after registration answers 500 (O_NOFOLLOW catches TOCTOU).
+    outside = tmp_path / "secret.txt"
+    outside.write_bytes(b"secret")
+    f.unlink()
+    f.symlink_to(outside)
+    with pytest.raises(urllib.error.HTTPError) as exc_swap:
+        urllib.request.urlopen(f"{base}/api/artifacts/{art.id}?token={TOKEN}", timeout=5)
+    assert exc_swap.value.code == 500
+
+
 def test_oversized_body_answers_413(server):
     """The size gate fires on the header, before any body byte is read —
     so the probe sends a huge Content-Length with only a stub of body and

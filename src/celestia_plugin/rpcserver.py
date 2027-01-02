@@ -22,6 +22,9 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import math
+import os
+import stat
 import threading
 import time
 import urllib.parse
@@ -30,17 +33,21 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
+from .artifacts import ArtifactError, ArtifactStore, _ID_RE
+from .jobs import JobTable
 from .jsonrpc import (
     INTERNAL_ERROR,
-    METHOD_NOT_FOUND,
+    INVALID_PARAMS,
+    INVALID_REQUEST,
     JSONRPC_VERSION,
+    METHOD_NOT_FOUND,
+    PARSE_ERROR,
     RpcError,
     RpcRequest,
+    error_response,
     parse_message,
     result_response,
 )
-from .artifacts import ArtifactError, ArtifactStore
-from .jobs import JobTable
 
 log = logging.getLogger("celestia_plugin.rpc")
 
@@ -49,6 +56,7 @@ MethodFn = Callable[[dict[str, Any], "RequestContext"], Any]
 # Notification ring size — a poller that falls further behind than this
 # loses the tail, by design (progress streams are lossy, states are not).
 _EVENT_RING = 1024
+_STREAM_CHUNK_BYTES = 64 * 1024
 
 
 @dataclass
@@ -77,12 +85,19 @@ class RpcServer:
         artifacts: ArtifactStore | None = None,
         handler_timeout: float = 30.0,
     ) -> None:
-        if not token:
+        if not isinstance(token, str) or not token.strip():
             raise ValueError("refusing to serve without a token — generate a per-engine secret")
+        if (
+            isinstance(handler_timeout, bool)
+            or not isinstance(handler_timeout, (int, float))
+            or not math.isfinite(handler_timeout)
+            or handler_timeout <= 0
+        ):
+            raise ValueError(f"handler_timeout must be a positive finite number, got {handler_timeout!r}")
         self.token = token
         self.name = name
         self.version = version
-        self.handler_timeout = handler_timeout
+        self.handler_timeout = float(handler_timeout)
         self.jobs = jobs
         self.artifacts = artifacts
         self._methods: dict[str, MethodFn] = {}
@@ -100,7 +115,7 @@ class RpcServer:
     # ── registration ────────────────────────────────────────────────
 
     def register(self, method: str, fn: MethodFn) -> None:
-        if not method or method.startswith("/"):
+        if not isinstance(method, str) or not method or method.startswith("/") or method.strip() != method:
             raise ValueError(f"invalid method name: {method!r}")
         if method in self._methods:
             raise ValueError(f"method already registered: {method}")
@@ -127,7 +142,7 @@ class RpcServer:
     def _events_poll(self, params: dict[str, Any], _ctx: RequestContext) -> dict[str, Any]:
         since = params.get("since", 0)
         if isinstance(since, bool) or not isinstance(since, int) or since < 0:
-            raise RpcError(-32000, "since must be a non-negative integer")
+            raise RpcError(INVALID_PARAMS, "since must be a non-negative integer")
         with self._event_lock:
             events = [payload for seq, payload in self._events if seq > since]
             nxt = self._event_seq
@@ -153,23 +168,24 @@ class RpcServer:
         if fn is None:
             if req.is_notification:
                 return None
-            from .jsonrpc import error_response
-
-            return error_response(req.id, METHOD_NOT_FOUND, f"method not found: {req.method}").to_payload()
+            return error_response(
+                req.id, METHOD_NOT_FOUND, f"method not found: {req.method}"
+            ).to_payload()
+        if req.params is not None and not isinstance(req.params, dict):
+            if req.is_notification:
+                return None
+            return error_response(req.id, INVALID_PARAMS, "params must be an object").to_payload()
         try:
             result = fn(req.params if isinstance(req.params, dict) else {}, ctx)
         except RpcError as exc:
             if req.is_notification:
                 return None
-            from .jsonrpc import error_response
-
-            return error_response(req.id, exc.code, exc.message, exc.data).to_payload()
+            resp_id = exc.id if exc.has_explicit_id else req.id
+            return error_response(resp_id, exc.code, exc.message, exc.data).to_payload()
         except Exception as exc:  # noqa: BLE001 - the server is the boundary
             log.exception("method %s raised", req.method)
             if req.is_notification:
                 return None
-            from .jsonrpc import error_response
-
             # Deliberate: engines are internal, post-auth surfaces, and the
             # operator's panel needs the real reason more than secrecy from
             # authenticated callers. A public-facing host would redact here.
@@ -192,9 +208,8 @@ class RpcServer:
         try:
             requests = parse_message(raw)
         except RpcError as exc:
-            from .jsonrpc import error_response
-
-            return 200, error_response(None, exc.code, exc.message).to_payload()
+            resp_id = exc.id if exc.has_explicit_id else None
+            return 200, error_response(resp_id, exc.code, exc.message).to_payload()
         # Per-call local, never instance state: ThreadingHTTPServer runs
         # handle_payload concurrently, and a shared flag would let a slow
         # single request inherit a concurrent batch's reply shape.
@@ -241,12 +256,18 @@ class RpcServer:
                     # circular/degenerate structure) — answer a structured
                     # 500 instead of dropping the connection.
                     status, body = 500, json.dumps(
-                        {"jsonrpc": JSONRPC_VERSION, "id": None,
-                         "error": {"code": INTERNAL_ERROR,
-                                   "message": "handler result is not JSON-serializable"}}
+                        {
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": None,
+                            "error": {
+                                "code": INTERNAL_ERROR,
+                                "message": "handler result is not JSON-serializable",
+                            },
+                        }
                     ).encode("utf-8")
+                    self.close_connection = True
                 self.send_response(status)
-                if status >= 400:
+                if self.close_connection:
                     self.send_header("Connection", "close")
                 if body:
                     self.send_header("Content-Type", "application/json")
@@ -276,18 +297,32 @@ class RpcServer:
                 if not self._authorized():
                     self._send_json(401, {"error": "unauthorized"})
                     return
-                try:
-                    length = int(self.headers.get("Content-Length") or 0)
-                except ValueError:
-                    self._send_json(400, {"error": "Content-Length is not a number"})
+                if self.headers.get("Transfer-Encoding"):
+                    self._send_json(411, {"error": "Content-Length required (chunked transfer unsupported)"})
                     return
-                if length < 0:
-                    self._send_json(400, {"error": "Content-Length is negative"})
-                    return
+                raw_len = self.headers.get("Content-Length")
+                if raw_len is None:
+                    length = 0
+                else:
+                    raw_len_s = raw_len.strip()
+                    if not raw_len_s or not raw_len_s.isascii() or not raw_len_s.isdigit():
+                        self._send_json(400, {"error": "Content-Length is not a non-negative integer"})
+                        return
+                    length = int(raw_len_s)
                 if length > rpc.max_body_bytes:
                     self._send_json(413, {"error": f"body exceeds {rpc.max_body_bytes} bytes"})
                     return
-                body = self.rfile.read(length) if length else b""
+                if length == 0:
+                    body = b""
+                else:
+                    try:
+                        body = self.rfile.read(length)
+                    except TimeoutError:
+                        self._send_json(408, {"error": "request body timed out"})
+                        return
+                    if len(body) < length:
+                        self._send_json(400, {"error": "incomplete request body"})
+                        return
                 status, payload = rpc.handle_payload(body, self.client_address[0])
                 self._send_json(status, payload)
 
@@ -296,30 +331,49 @@ class RpcServer:
                 if parsed.path == "/health":
                     self._send_json(200, rpc.health_payload())
                     return
-                if rpc.artifacts is not None and parsed.path.startswith("/api/artifacts/"):
+                prefix = "/api/artifacts/"
+                if rpc.artifacts is not None and parsed.path.startswith(prefix):
                     # Same token gate as the RPC face — the artifact id is
                     # an addressing scheme, not the authorization.
                     if not self._authorized():
                         self._send_json(401, {"error": "unauthorized"})
                         return
-                    artifact_id = parsed.path.rsplit("/", 1)[-1]
+                    artifact_id = parsed.path[len(prefix) :]
+                    if not _ID_RE.fullmatch(artifact_id):
+                        self._send_json(404, {"error": "unknown artifact"})
+                        return
                     artifact = rpc.artifacts.get(artifact_id)
                     if artifact is None:
                         self._send_json(404, {"error": "unknown artifact"})
                         return
                     try:
                         path = rpc.artifacts.path_of(artifact)
-                        data = path.read_bytes()
+                        # Open without following a symlink swapped in after
+                        # registration, and verify regular-file mode on the fd.
+                        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                        fd = os.open(path, open_flags)
+                        try:
+                            st = os.fstat(fd)
+                            if not stat.S_ISREG(st.st_mode):
+                                raise ArtifactError("artifact is no longer a regular file")
+                            with os.fdopen(fd, "rb") as fh:
+                                fd = -1  # ownership transferred to fh
+                                self.send_response(200)
+                                self.send_header("Content-Type", "application/octet-stream")
+                                self.send_header("Content-Length", str(st.st_size))
+                                self.end_headers()
+                                while True:
+                                    chunk = fh.read(_STREAM_CHUNK_BYTES)
+                                    if not chunk:
+                                        break
+                                    self.wfile.write(chunk)
+                        finally:
+                            if fd >= 0:
+                                os.close(fd)
                     except (ArtifactError, OSError):
                         # containment trip (e.g. a symlink swapped in after
                         # registration) is a server fault, not a hang
                         self._send_json(500, {"error": "artifact unreadable"})
-                        return
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/octet-stream")
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    self.wfile.write(data)
                     return
                 self._send_json(404, {"error": "not found"})
 

@@ -84,3 +84,46 @@ def test_batch_with_invalid_entry_is_invalid():
 def test_params_default_to_empty_dict():
     (req,) = parse_message(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "m"}))
     assert req.params == {}
+
+
+def test_invalid_request_preserves_valid_request_id():
+    # JSON-RPC 2.0 §5: if a valid id was detected on an invalid request,
+    # the error response MUST carry that id (not null).
+    with pytest.raises(RpcError) as exc1:
+        parse_message(json.dumps({"jsonrpc": "1.0", "id": 42, "method": "m"}))
+    assert exc1.value.code == INVALID_REQUEST
+    assert exc1.value.id == 42
+    assert exc1.value.has_explicit_id is True
+
+    # Explicit null id on invalid request is still preserved as null.
+    with pytest.raises(RpcError) as exc2:
+        parse_message(json.dumps({"jsonrpc": "1.0", "id": None, "method": "m"}))
+    assert exc2.value.id is None
+    assert exc2.value.has_explicit_id is True
+
+    # Invalid id (bool / array / fractional float) yields id=None.
+    for bad_id in (True, [1], 1.5):
+        with pytest.raises(RpcError) as exc_bad:
+            parse_message(json.dumps({"jsonrpc": "2.0", "id": bad_id, "method": "m"}))
+        assert exc_bad.value.code == INVALID_REQUEST
+        assert exc_bad.value.id is None
+
+
+def test_rpc_error_code_bounds_and_payload():
+    from celestia_plugin.jsonrpc import INTERNAL_ERROR, error_response
+
+    err = RpcError(-32000, "app error", data={"detail": "x"})
+    assert err.to_payload() == {"code": -32000, "message": "app error", "data": {"detail": "x"}}
+    # Standard and app error boundaries accepted; out-of-range and bool rejected.
+    RpcError(INTERNAL_ERROR, "ok")
+    RpcError(-32099, "ok")
+    for bad_code in (True, 0, -32604, -31999, -32100, -33000, "code"):
+        with pytest.raises(ValueError):
+            RpcError(bad_code, "bad")  # type: ignore[arg-type]
+
+    resp = error_response(9, -32602, "bad params")
+    assert resp.to_payload() == {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "error": {"code": -32602, "message": "bad params"},
+    }
